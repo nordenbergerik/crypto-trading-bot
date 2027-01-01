@@ -1,57 +1,49 @@
-module Bot.Engine (runBot) where
+-- | The trading logic shared by live trading and backtesting. It is pure: the
+-- two modes only differ in where prices come from and what they print.
+module Bot.Engine
+    ( TradingState(..)
+    , StepResult(..)
+    , initialState
+    , processPrice
+    ) where
 
-import Control.Concurrent.Async (async, wait)
-import Control.Concurrent.STM (TQueue, newTQueueIO, atomically, readTQueue)
-
+import Data.Sequence (Seq, (|>))
 import qualified Data.Sequence as Seq
-import Data.Sequence
-import Bot.API (streamMarketData)
-import Bot.Types (Balance(Balance), TradeTick (p), NumOfBTCInWallet, BTCPrice(BTCPrice))
-import Bot.Strategy (movingAverage, makeDecision)
 
-import Bot.Accounting (updateBalance, updateWallet, roi)
+import Bot.Accounting (applyDecision)
+import Bot.Config (initialBalance, smaPeriod)
+import Bot.Strategy (makeDecision, movingAverage)
+import Bot.Types (BTCPrice, Decision (..), Portfolio (..))
 
-initialBalance :: Balance
-initialBalance = 1000000.00000000
+data TradingState = TradingState
+    { portfolio :: !Portfolio
+    , recentPrices :: !(Seq BTCPrice)  -- ^ At most 'smaPeriod' prices, oldest first
+    } deriving (Show, Eq)
 
-smaPeriod :: Int 
-smaPeriod = 20
+-- | What happened when a price was processed.
+data StepResult = StepResult
+    { stepSMA :: !(Maybe BTCPrice)  -- ^ 'Nothing' until 'smaPeriod' prices have been seen
+    , stepDecision :: !Decision
+    , stepState :: !TradingState
+    } deriving (Show, Eq)
 
-runBot :: IO ()
-runBot = do
-    sharedQueue <- newTQueueIO :: IO (TQueue TradeTick)
-    apiThread <- async (streamMarketData sharedQueue)
+initialState :: TradingState
+initialState = TradingState (Portfolio initialBalance 0) Seq.empty
 
-    let initialHistory = Seq.Empty 
-    engineLoop initialBalance 0 sharedQueue initialHistory
+-- | Feed one price to the bot: update the SMA, decide, and trade.
+-- The bot holds until it has enough prices for a full SMA.
+processPrice :: TradingState -> BTCPrice -> StepResult
+processPrice (TradingState currentPortfolio previousPrices) price =
+    StepResult sma decision (TradingState newPortfolio prices)
+  where
+    allPrices = previousPrices |> price
+    prices = Seq.drop (Seq.length allPrices - smaPeriod) allPrices
 
-    wait apiThread
+    sma | Seq.length prices < smaPeriod = Nothing
+        | otherwise = movingAverage prices
 
-engineLoop :: Balance -> NumOfBTCInWallet -> TQueue TradeTick -> Seq BTCPrice -> IO ()
-engineLoop balance numBTCInWallet queue history = do
-    tick <- atomically $ readTQueue queue
-    
-    let price = BTCPrice (read (p tick)) 
-    let updatedHistory = history |> price
+    decision = case sma of
+        Nothing -> Hold
+        Just average -> makeDecision price average currentPortfolio
 
-    let trimmedHistory = if (Seq.length updatedHistory) > smaPeriod 
-                        then Seq.drop 1 updatedHistory 
-                        else updatedHistory
-
-    let sma = movingAverage trimmedHistory
-
-    let decision = makeDecision price sma balance numBTCInWallet
-
-    let newBalance = updateBalance balance price decision
-
-    let newNumOfBTCInWallet = updateWallet numBTCInWallet decision
-
-    putStrLn $ "Price: " ++ show price
-                ++ "\nSMA: " ++ show sma
-                ++ "\n" ++ show decision 
-                ++ "\nBalance: " ++ show newBalance
-                ++ "\nBTC in Wallet: " ++ show newNumOfBTCInWallet
-                ++ "\nROI: " ++ show (roi newBalance newNumOfBTCInWallet price initialBalance)
-                ++ "\n"
-
-    engineLoop newBalance newNumOfBTCInWallet queue trimmedHistory
+    newPortfolio = applyDecision price decision currentPortfolio

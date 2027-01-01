@@ -1,39 +1,52 @@
-module Bot.Backtest (parseAndSimulateHistoricData) where
+-- | Running the strategy on historical prices.
+module Bot.Backtest (BacktestReport(..), runBacktest, simulate) where
 
-import Bot.Types (BacktestTradeTick(..), BTCPrice (..), Balance (..))
-import Data.Text (pack)
-import Control.Monad (forM_)
-import Control.Concurrent.STM (TQueue, newTQueueIO)
-import Bot.BacktestEngine (backTestEngineLoop, initialBalance)
-import qualified Data.Sequence as Seq
-import Control.Concurrent.STM.TQueue (writeTQueue)
-import Control.Monad.STM (atomically)
-import Bot.ROI(tryReadFile)
-import Data.Maybe
+import qualified Data.List as List
+import Data.List.NonEmpty (NonEmpty, nonEmpty)
+import qualified Data.List.NonEmpty as NonEmpty
 
-parseAndSimulateHistoricData :: IO ()
-parseAndSimulateHistoricData = do
-    btcDataResult <- tryReadFile "data/BTCUSDT_Binance_futures_UM_hour.csv"
-    case btcDataResult of
-        Left e -> do
-            putStrLn $ "Error reading BTC data: " ++ show e
-        Right btcData -> do
-            let dataLines = reverse $ drop 2 $ filter (not . null) (lines btcData)
-            let tradeTicks = catMaybes $ map parseTradeTick dataLines
-            queue <- newTQueueIO :: IO (TQueue BacktestTradeTick)
-            forM_ tradeTicks $ \tick -> atomically $ writeTQueue queue tick
-            let initialHistory = Seq.Empty
-            backTestEngineLoop initialBalance 0 queue initialHistory (BTCPrice 0.0)
+import Bot.Config (historicalDataPath, initialBalance)
+import Bot.Engine (StepResult (..), TradingState (..), initialState, processPrice)
+import Bot.HistoricalData (loadCandles)
+import Bot.ROI (buyAndHoldROI, portfolioROI)
+import Bot.Types (BTCPrice, Candle (..), Portfolio)
 
-wordsWhen :: (Char -> Bool) -> String -> [String]
-wordsWhen p s =  case dropWhile p s of
-                      "" -> []
-                      s' -> w : wordsWhen p s''
-                            where (w, s'') = break p s'
+data BacktestReport = BacktestReport
+    { finalPortfolio :: Portfolio
+    , botROI :: Maybe Double
+    , holdROI :: Maybe Double  -- ^ Buying at the first price and never selling
+    } deriving (Show, Eq)
 
-parseTradeTick :: String -> Maybe BacktestTradeTick
-parseTradeTick line =
-    let parts = wordsWhen (==',') line
-    in if length parts >= 4
-       then Just $ BacktestTradeTick (pack (parts !! 2)) (BTCPrice (read (parts !! 3))) (pack (parts !! 1))
-       else Nothing
+-- | Backtest on the bundled data and print how the bot did against buy and hold.
+runBacktest :: IO ()
+runBacktest = do
+    loaded <- loadCandles historicalDataPath
+    case loaded of
+        Left err -> putStrLn $ "Error reading BTC data: " ++ show err
+        Right candles -> case nonEmpty (map closePrice candles) of
+            Nothing -> putStrLn $ "No valid candles found in " ++ historicalDataPath
+            Just prices -> putStrLn $ formatReport (length prices) (simulate prices)
+
+-- | Trade through the prices, given oldest first. Both ROIs are measured from
+-- the same prices so that they are comparable.
+simulate :: NonEmpty BTCPrice -> BacktestReport
+simulate prices = BacktestReport
+    { finalPortfolio = endPortfolio
+    , botROI = portfolioROI initialBalance lastPrice endPortfolio
+    , holdROI = buyAndHoldROI (NonEmpty.head prices) lastPrice
+    }
+  where
+    lastPrice = NonEmpty.last prices
+    endPortfolio = portfolio (List.foldl' step initialState prices)
+    step state price = stepState (processPrice state price)
+
+formatReport :: Int -> BacktestReport -> String
+formatReport candleCount report = unlines
+    [ ""
+    , "=== Simulation Complete ==="
+    , "Candles processed: " ++ show candleCount
+    , "Buy and hold ROI (%): " ++ formatROI (holdROI report)
+    , "Trading bot ROI (%): " ++ formatROI (botROI report)
+    ]
+  where
+    formatROI = maybe "n/a" show
