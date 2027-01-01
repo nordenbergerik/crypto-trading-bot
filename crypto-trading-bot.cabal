@@ -27,10 +27,12 @@ library
   exposed-modules:
       Bot
       Bot.Accounting
-      Bot.API
       Bot.Backtest
-      Bot.BacktestEngine
+      Bot.BinanceStream
+      Bot.Config
       Bot.Engine
+      Bot.HistoricalData
+      Bot.LiveTrading
       Bot.ROI
       Bot.Strategy
       Bot.Types
@@ -82,8 +84,13 @@ test-suite crypto-trading-bot-test
   type: exitcode-stdio-1.0
   main-is: Spec.hs
   other-modules:
+      AccountingSpec
+      BacktestSpec
+      EngineSpec
+      HistoricalDataSpec
       ROISpec
-      UtilSpec
+      StrategySpec
+      TypesSpec
       Paths_crypto_trading_bot
   autogen-modules:
       Paths_crypto_trading_bot

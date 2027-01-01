@@ -1,6 +1,5 @@
-module Bot (startApp) where
+-- | Entry points for the two modes the bot can run in.
+module Bot (runLiveTrading, runBacktest) where
 
-import qualified Bot.Engine as Engine
-
-startApp :: IO ()
-startApp = Engine.runBot
+import Bot.Backtest (runBacktest)
+import Bot.LiveTrading (runLiveTrading)
